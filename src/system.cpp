@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gz_cesium/mesh.hpp"
+#include "gz_cesium/coverage.hpp"
 #include "gz_cesium/model.hpp"
 #include "gz_cesium/task_pool.hpp"
 #include "gz_cesium/credentials.hpp"
@@ -300,11 +301,13 @@ class CesiumSystem final : public gz::sim::System,
     lastUpdate_ = now;
     if (tilesets_.empty() || !error_.empty()) { publish(); return; }
     try {
+      coverage_.begin(followNames_);
       std::map<gz::sim::Entity, glm::dvec3> anchors;
       ecm.Each<gz::sim::components::Model, gz::sim::components::Name, gz::sim::components::Static>(
           [&](const gz::sim::Entity& entity, const auto*, const auto* name, const auto* isStatic) {
         if (!isStatic->Data() && (followNames_.empty() || followNames_.contains(name->Data()))) {
           const auto p = gz::sim::worldPose(entity, ecm).Pos();
+          coverage_.observe(name->Data());
           anchors.emplace(entity, glm::dvec3(p.X(), p.Y(), p.Z()));
           initialClearance_.try_emplace(entity, p.Z());
         }
@@ -396,18 +399,18 @@ class CesiumSystem final : public gz::sim::System,
         if (!wanted.contains(pointer)) { creator_->RequestRemoveEntity(record.entity); ++removed_; }
       active_ = std::move(wanted);
       resources_->collect();
-      if (!ready_ && selectionStable_ >= 5 && !active_.empty() && resources_->failures == 0) {
-        bool covered = true;
+      if (!ready_) {
+        bool covered = selectionStable_ >= 5 && !active_.empty() && resources_->failures == 0;
         std::map<gz::sim::Entity, double> heights;
         for (const auto& [entity, anchor] : anchors) {
+          if (!covered) break;
           auto ground = heightAt(anchor.x, anchor.y);
           for (const auto& offset : {glm::dvec2(-1,-.7), glm::dvec2(-1,.7), glm::dvec2(1,-.7), glm::dvec2(1,.7)})
             covered &= heightAt(anchor.x+offset.x, anchor.y+offset.y).has_value();
           if (!ground) covered = false;
           else heights.emplace(entity, *ground);
         }
-        stableFrames_ = covered ? stableFrames_+1 : 0;
-        if (stableFrames_ >= 3) {
+        if (coverage_.update(covered)) {
           if (placeOnGround_) for (const auto& [entity, height] : heights) {
             auto pose = gz::sim::worldPose(entity, ecm);
             pose.Pos().Z(height + initialClearance_.at(entity));
@@ -462,6 +465,9 @@ class CesiumSystem final : public gz::sim::System,
     out.StartObject();
     out.Key("schema"); out.Int(1);
     out.Key("ready"); out.Bool(ready_);
+    out.Key("missing_follow_models"); out.StartArray();
+    for (const auto& name : coverage_.missing()) out.String(name.c_str());
+    out.EndArray();
     out.Key("error"); out.String(error_.c_str());
     out.Key("source"); out.String(source_.c_str());
     out.Key("progress"); out.Double(progress_);
@@ -558,7 +564,8 @@ class CesiumSystem final : public gz::sim::System,
   Clock::time_point lastUpdate_{};
   double radius_{15.}, interval_{.2}, progress_{};
   bool waitForTerrain_{true}, placeOnGround_{true}, ready_{};
-  unsigned stableFrames_{}, selectionStable_{};
+  StartupCoverage coverage_;
+  unsigned selectionStable_{};
   std::uint64_t created_{}, removed_{};
 };
 }  // namespace gz_cesium

@@ -124,7 +124,7 @@ See `worlds/local_tiles.world` and `worlds/caltech.world` for examples.
 | `latitude`, `longitude`, `height` | WGS84 ENU origin: degrees and ellipsoid metres. Match the world's `spherical_coordinates`. |
 | `ion_asset_id` | Cesium ion asset, default 2275207. Up to four repeated assets are supported. |
 | `tileset_url` | Direct 3D Tiles URL or local file, instead of ion. `GZ_CESIUM_TILESET_URL` overrides it. |
-| `follow_model` | Repeated dynamic model names. By default, track every non-static model. |
+| `follow_model` | Repeated dynamic model names. Startup waits for all named models and three consecutive covered updates. The status field `missing_follow_models` lists absent names. By default, track every non-static model. |
 | `stream_radius` | Native selection radius around vehicles, default 150 m. Bounding volumes may straddle the boundary. |
 | `contact_radius` | Retain settled local contact tiles near vehicles, default 15 m. |
 | `maximum_screen_space_error` | Native LOD threshold: default 4, Caltech 2. |
