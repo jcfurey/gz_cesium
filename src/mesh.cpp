@@ -17,10 +17,75 @@
 #include <glm/gtc/matrix_inverse.hpp>
 #include <cmath>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 
 namespace gz_cesium {
 using CesiumGltfContent::GltfUtilities;
+
+namespace {
+// A failed or empty tile never reaches Resources::free. Own only the
+// directory created by this load, until all exports have succeeded.
+struct PendingTile {
+  std::filesystem::path path;
+  bool complete{};
+  explicit PendingTile(const std::filesystem::path& directory) : path(directory) {
+    if (!std::filesystem::create_directories(path))
+      throw std::runtime_error("Tile directory already exists: " + path.string());
+  }
+  ~PendingTile() {
+    if (!complete) {
+      std::error_code error;
+      std::filesystem::remove_all(path, error);
+    }
+  }
+};
+
+void requireExport(const std::filesystem::path& path) {
+  if (!std::filesystem::is_regular_file(path) || std::filesystem::file_size(path) == 0)
+    throw std::runtime_error("Tile export failed: " + path.string());
+}
+
+bool normalizeFinite(glm::dvec3& normal) {
+  const double squared = glm::dot(normal, normal);
+  if (!(squared > 0.) || !std::isfinite(squared)) return false;
+  normal /= std::sqrt(squared);
+  return true;
+}
+
+void addNormals(gz::common::SubMesh& mesh, const CesiumGltf::NormalAccessorType& normals,
+                const glm::dmat3& transform, std::span<const glm::dvec3> points,
+                std::span<const std::uint32_t> indices) {
+  const bool authored = std::visit(CesiumGltf::StatusFromAccessor{}, normals) == CesiumGltf::AccessorViewStatus::Valid &&
+      glm::determinant(transform) != 0.;
+  const auto normalTransform = authored ? glm::inverseTranspose(transform) : glm::dmat3(0.);
+  std::vector<glm::dvec3> sums;
+  for (std::size_t i = 0; i < points.size(); ++i) {
+    glm::dvec3 normal(0.);
+    if (authored) {
+      const auto n = std::visit(CesiumGltf::NormalFromAccessor{static_cast<std::int64_t>(i)}, normals);
+      if (n) normal = normalTransform * *n;
+    }
+    if (!normalizeFinite(normal)) {
+      // Some photogrammetry tiles have isolated zero or non-finite normals.
+      // Lazily reconstruct only the missing values from the final ENU winding.
+      if (sums.empty()) {
+        sums.resize(points.size(), glm::dvec3(0.));
+        for (std::size_t j = 0; j < indices.size(); j += 3) {
+          const auto a = indices[j], b = indices[j+1], c = indices[j+2];
+          const auto face = glm::cross(points[b] - points[a], points[c] - points[a]);
+          sums[a] += face;
+          sums[b] += face;
+          sums[c] += face;
+        }
+      }
+      normal = sums[i];
+      if (!normalizeFinite(normal)) normal = glm::dvec3(0., 0., 1.);
+    }
+    mesh.AddNormal(normal.x, normal.y, normal.z);
+  }
+}
+}  // namespace
 
 glm::dmat4 enuToEcef(double latitude, double longitude, double height) {
   using namespace CesiumGeospatial;
@@ -35,7 +100,8 @@ bool TileMesh::near(const glm::dvec3& point, double radius) const {
 }
 
 std::optional<double> TileMesh::heightAt(double x, double y) const {
-  if (x < minimum.x - 1e-6 || x > maximum.x + 1e-6 ||
+  if (!std::isfinite(x) || !std::isfinite(y) ||
+      x < minimum.x - 1e-6 || x > maximum.x + 1e-6 ||
       y < minimum.y - 1e-6 || y > maximum.y + 1e-6) return {};
   std::optional<double> highest;
   for (const auto& face : triangles) {
@@ -48,7 +114,7 @@ std::optional<double> TileMesh::heightAt(double x, double y) const {
     const double v = ((c.y-a.y)*(x-c.x) + (a.x-c.x)*(y-c.y))/denominator;
     if (u < -1e-7 || v < -1e-7 || u+v > 1.+1e-7) continue;
     const double z = u*a.z + v*b.z + (1.-u-v)*c.z;
-    if (!highest || z > *highest) highest = z;
+    if (std::isfinite(z) && (!highest || z > *highest)) highest = z;
   }
   return highest;
 }
@@ -59,6 +125,7 @@ std::shared_ptr<TileMesh> prepareMesh(const CesiumGltf::Model& model,
   auto result = std::make_shared<TileMesh>();
   result->id = id;
   result->directory = directory / ("tile_" + std::to_string(id));
+  PendingTile pending(result->directory);
   std::filesystem::create_directories(result->directory/"meshes");
   std::filesystem::create_directories(result->directory/"materials/textures");
   result->uri = result->directory / "meshes/mesh.dae";
@@ -70,30 +137,31 @@ std::shared_ptr<TileMesh> prepareMesh(const CesiumGltf::Model& model,
       const CesiumGltf::Node&, const CesiumGltf::Mesh&,
       const CesiumGltf::MeshPrimitive& primitive, const glm::dmat4& node) {
     if (primitive.mode != CesiumGltf::MeshPrimitive::Mode::TRIANGLES) return;
-    auto position = primitive.attributes.find("POSITION");
-    if (position == primitive.attributes.end()) return;
-    CesiumGltf::AccessorView<glm::vec3> positions(gltf, position->second);
-    if (positions.status() != CesiumGltf::AccessorViewStatus::Valid || positions.size() == 0)
+    if (!primitive.attributes.contains("POSITION")) return;
+    const auto positions = CesiumGltf::getPositionAccessorView(gltf, primitive);
+    const auto vertexCount = std::visit(CesiumGltf::CountFromAccessor{}, positions);
+    if (std::visit(CesiumGltf::StatusFromAccessor{}, positions) != CesiumGltf::AccessorViewStatus::Valid ||
+        vertexCount <= 0 || static_cast<std::size_t>(vertexCount) > std::numeric_limits<std::uint32_t>::max() - result->vertices.size())
       throw std::runtime_error("Invalid decoded tile positions");
     const auto transform = root * node;
-    const auto normalTransform = glm::inverseTranspose(glm::dmat3(transform));
     std::vector<std::uint32_t> indices;
     if (primitive.indices < 0) {
-      indices.resize(positions.size());
-      std::iota(indices.begin(), indices.end(), 0);
+      indices.resize(vertexCount);
+      std::iota(indices.begin(), indices.end(), 0u);
     } else {
       std::visit([&](const auto& accessor) {
         using T = std::decay_t<decltype(accessor)>;
         if constexpr (!std::is_same_v<T, std::monostate>) {
           if (accessor.status() != CesiumGltf::AccessorViewStatus::Valid)
             throw std::runtime_error("Invalid decoded tile indices");
+          indices.reserve(accessor.size());
           for (std::int64_t i = 0; i < accessor.size(); ++i) indices.push_back(accessor[i]);
         }
       }, CesiumGltf::getIndexAccessorView(gltf, primitive));
     }
     if (indices.empty() || indices.size()%3) throw std::runtime_error("Invalid tile triangle list");
     for (const auto index : indices)
-      if (index >= positions.size()) throw std::runtime_error("Tile index out of bounds");
+      if (index >= vertexCount) throw std::runtime_error("Tile index out of bounds");
     if (glm::determinant(glm::dmat3(transform)) < 0.)
       for (std::size_t i = 0; i < indices.size(); i += 3) std::swap(indices[i+1], indices[i+2]);
 
@@ -143,6 +211,7 @@ std::shared_ptr<TileMesh> prepareMesh(const CesiumGltf::Model& model,
               (directory.filename().string() + "_tile_" + std::to_string(id) +
                "_texture_" + std::to_string(mesh.SubMeshCount()) + ".png");
           output.SavePNG(path.string());
+          requireExport(path);
           material->SetTextureImage(path.string());
           visual.texture = path;
           result->textureBytes += rgba.size();
@@ -159,73 +228,69 @@ std::shared_ptr<TileMesh> prepareMesh(const CesiumGltf::Model& model,
     submesh->SetName("primitive_" + std::to_string(mesh.SubMeshCount()));
     submesh->SetPrimitiveType(gz::common::SubMesh::TRIANGLES);
     submesh->SetMaterialIndex(mesh.AddMaterial(material));
-    CesiumGltf::AccessorView<glm::vec3> normals(gltf,
-        primitive.attributes.contains("NORMAL") ? primitive.attributes.at("NORMAL") : -1);
-    const auto uvName = "TEXCOORD_" + std::to_string(uvSet);
-    CesiumGltf::AccessorView<glm::vec2> uv(gltf,
-        primitive.attributes.contains(uvName) ? primitive.attributes.at(uvName) : -1);
-    const auto base = std::uint32_t(result->vertices.size());
-    for (std::int64_t i = 0; i < positions.size(); ++i) {
-      const auto point = glm::dvec3(transform*glm::dvec4(positions[i], 1.));
+    const auto uv = CesiumGltf::getTexCoordAccessorView(gltf, primitive, uvSet);
+    const bool hasUv = std::visit(CesiumGltf::StatusFromAccessor{}, uv) == CesiumGltf::AccessorViewStatus::Valid;
+    if ((hasUv && std::visit(CesiumGltf::CountFromAccessor{}, uv) != vertexCount) || (!hasUv && !visual.texture.empty()))
+      throw std::runtime_error("Missing or incomplete tile texture coordinates");
+    const auto base = static_cast<std::uint32_t>(result->vertices.size());
+    for (std::int64_t i = 0; i < vertexCount; ++i) {
+      const auto position = std::visit(CesiumGltf::PositionFromAccessor{i}, positions);
+      if (!position) throw std::runtime_error("Missing tile vertex");
+      const auto point = glm::dvec3(transform * glm::dvec4(*position, 1.));
       if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z))
         throw std::runtime_error("Non-finite tile vertex");
       result->minimum = glm::min(result->minimum, point);
       result->maximum = glm::max(result->maximum, point);
       result->vertices.push_back(point);
       submesh->AddVertex(point.x, point.y, point.z);
-      if (normals.status() == CesiumGltf::AccessorViewStatus::Valid && i < normals.size()) {
-        const auto n = glm::normalize(normalTransform*glm::dvec3(normals[i]));
-        submesh->AddNormal(n.x, n.y, n.z);
-      }
-      if (uv.status() == CesiumGltf::AccessorViewStatus::Valid && i < uv.size())
+      if (hasUv) {
+        const auto coord = std::visit(CesiumGltf::TexCoordFromAccessor{i}, uv);
+        if (!coord || !std::isfinite(coord->x) || !std::isfinite(coord->y))
+          throw std::runtime_error("Invalid tile texture coordinate");
         // Gazebo's exporter and loader each flip V. Their round trip keeps
         // Gazebo's internal, image-origin convention, which matches glTF.
-        submesh->AddTexCoord(uv[i].x, uv[i].y);
+        submesh->AddTexCoord(coord->x, coord->y);
+      }
     }
+    addNormals(*submesh, CesiumGltf::getNormalAccessorView(gltf, primitive), glm::dmat3(transform),
+               std::span<const glm::dvec3>(result->vertices).subspan(base), indices);
     for (const auto index : indices) submesh->AddIndex(index);
     for (std::size_t i = 0; i < indices.size(); i += 3)
       result->triangles.push_back({base+indices[i], base+indices[i+1], base+indices[i+2]});
-    if (submesh->NormalCount() != submesh->VertexCount()) submesh->RecalculateNormals();
-    // SDF material overrides apply to a whole visual. Export one mesh per
-    // primitive so different source materials retain independent unlit/PBR
-    // settings in both the sensor renderer and an external Gazebo GUI.
-    gz::common::Mesh part;
-    part.SetName("cesium_part_"+std::to_string(id)+"_"+std::to_string(mesh.SubMeshCount()));
-    auto copy = std::make_unique<gz::common::SubMesh>();
-    copy->SetName("primitive");
-    copy->SetPrimitiveType(gz::common::SubMesh::TRIANGLES);
-    copy->SetMaterialIndex(part.AddMaterial(material));
-    for (unsigned i=0; i<submesh->VertexCount(); ++i) {
-      const auto point = submesh->Vertex(i);
-      copy->AddVertex(point.X(), point.Y(), point.Z());
-      const auto normal = submesh->Normal(i);
-      copy->AddNormal(normal.X(), normal.Y(), normal.Z());
-      if (i<submesh->TexCoordCount()) {
-        const auto uv = submesh->TexCoord(i);
-        copy->AddTexCoord(uv.X(), uv.Y());
-      }
-    }
-    for (unsigned i=0; i<submesh->IndexCount(); ++i) copy->AddIndex(submesh->Index(i));
-    part.AddSubMesh(std::move(copy));
-    const auto basename = result->directory/"meshes"/("visual_"+std::to_string(mesh.SubMeshCount()));
-    gz::common::ColladaExporter partExporter;
-    partExporter.Export(&part, basename.string(), false);
-    visual.uri = basename.string()+".dae";
-    if (!std::filesystem::is_regular_file(visual.uri)) throw std::runtime_error("Tile primitive export failed");
     result->visuals.push_back(std::move(visual));
     mesh.AddSubMesh(std::move(submesh));
   });
   // Empty render content is valid in a hierarchy, including some OSM building
   // parents. It must not poison the terrain readiness gate for other layers.
-  if (result->triangles.empty()) {
-    std::filesystem::remove_all(result->directory);
-    return {};
-  }
+  if (result->triangles.empty()) return {};
+
   gz::common::ColladaExporter exporter;
   exporter.Export(&mesh, (result->directory / "meshes/mesh").string(), false);
-  if (!std::filesystem::is_regular_file(result->uri)) throw std::runtime_error("Tile mesh export failed");
+  requireExport(result->uri);
+  if (result->visuals.size() == 1) {
+    // A single primitive already has its own material. Reuse its collider
+    // file and Gazebo mesh cache entry instead of exporting it twice.
+    result->visuals.front().uri = result->uri;
+  } else {
+    // SDF material overrides apply to a whole visual. Split only multi-part
+    // tiles so each source primitive retains its own unlit and PBR settings.
+    for (unsigned i = 0; i < mesh.SubMeshCount(); ++i) {
+      gz::common::Mesh part;
+      part.SetName("cesium_part_" + std::to_string(id) + "_" + std::to_string(i));
+      const auto source = mesh.SubMeshByIndex(i).lock();
+      const auto copy = part.AddSubMesh(*source).lock();
+      copy->SetMaterialIndex(part.AddMaterial(mesh.MaterialByIndex(source->GetMaterialIndex().value())));
+      const auto basename = result->directory / "meshes" / ("visual_" + std::to_string(i));
+      gz::common::ColladaExporter partExporter;
+      partExporter.Export(&part, basename.string(), false);
+      auto& visual = result->visuals[i];
+      visual.uri = basename.string() + ".dae";
+      requireExport(visual.uri);
+    }
+  }
   for (const auto& entry : std::filesystem::recursive_directory_iterator(result->directory))
     if (entry.is_regular_file()) result->exportedBytes += entry.file_size();
+  pending.complete = true;
   return result;
 }
 }  // namespace gz_cesium

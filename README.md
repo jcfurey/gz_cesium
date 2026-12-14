@@ -226,8 +226,11 @@ does not establish a hard memory bound or hours-long mission reliability.
 The adapter handles triangle glTF content and base-color textures. Materials
 marked `KHR_materials_unlit` use emissive texture maps with zero lit diffuse,
 preserving the source photogrammetry without darkening it under Gazebo lighting.
-Ordinary materials keep PBR lighting. Each primitive retains its material and
-the combined collision mesh uses the same triangles.
+Ordinary materials keep PBR lighting. A single primitive shares its mesh file
+with the collider. Multi-primitive tiles keep separate visuals with their own
+materials and one combined collider with the same triangles. The converter
+uses native glTF accessors for normalized integer attributes. Missing or
+invalid normals use area-weighted adjacent faces in ENU coordinates.
 Raster overlays, Gaussian splats, animation and advanced material extensions
 are not implemented. Photogrammetry can have coarse or missing surfaces under
 foliage and around narrow passages; inspect the source before placing robots.

@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <unistd.h>
 
@@ -110,11 +111,67 @@ TEST_F(MeshTest, CorruptIndicesAreRejectedBeforePhysicsUsesThem) {
   std::uint32_t invalid = 0xffffffffu;
   std::memcpy(data.data()+view.byteOffset+accessor.byteOffset, &invalid, sizeof(invalid));
   EXPECT_THROW(gz_cesium::prepareMesh(model, glm::dmat4(1), glm::dmat4(1), directory, 3), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(directory/"tile_3"));
 }
 
 TEST_F(MeshTest, EmptyHierarchyContentDoesNotFailTerrainLoading) {
   CesiumGltf::Model empty;
   EXPECT_EQ(gz_cesium::prepareMesh(empty, glm::dmat4(1), glm::dmat4(1), directory, 4), nullptr);
+  EXPECT_FALSE(std::filesystem::exists(directory/"tile_4"));
+}
+
+TEST_F(MeshTest, RepairsInvalidNormalsAndPreservesValidOnes) {
+  auto source = fixture();
+  const auto& primitive = source.meshes[0].primitives[0];
+  const auto& accessor = source.accessors[primitive.attributes.at("NORMAL")];
+  const auto& view = source.bufferViews[accessor.bufferView];
+  auto& data = source.buffers[view.buffer].cesium.data;
+  const float values[] = {0, 0, 0, 1, 0, 0, std::numeric_limits<float>::quiet_NaN(), 0, 0};
+  ASSERT_GE(view.byteLength, static_cast<std::int64_t>(sizeof(values)));
+  std::memcpy(data.data()+view.byteOffset+accessor.byteOffset, values, sizeof(values));
+  const auto mesh = gz_cesium::prepareMesh(source, glm::dmat4(1.), glm::dmat4(1.), directory, 5);
+  const auto* loaded = gz::common::MeshManager::Instance()->Load(mesh->uri.string());
+  ASSERT_NE(loaded, nullptr);
+  const auto sub = loaded->SubMeshByIndex(0).lock();
+  ASSERT_NE(sub, nullptr);
+  ASSERT_EQ(sub->NormalCount(), sub->VertexCount());
+  EXPECT_NEAR(sub->Normal(0).Z(), 1., 1e-7);
+  EXPECT_NEAR(sub->Normal(1).X(), 1., 1e-7);
+  EXPECT_NEAR(sub->Normal(2).Z(), 1., 1e-7);
+  gz::common::MeshManager::Instance()->RemoveMesh(mesh->uri.string());
+}
+
+TEST_F(MeshTest, RejectsPartialTextureCoordinatesWithoutLeavingAnAtlas) {
+  auto source = fixture();
+  const auto& primitive = source.meshes[0].primitives[0];
+  --source.accessors[primitive.attributes.at("TEXCOORD_0")].count;
+  EXPECT_THROW(gz_cesium::prepareMesh(source, glm::dmat4(1.), glm::dmat4(1.), directory, 6), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(directory/"tile_6"));
+}
+
+TEST_F(MeshTest, PreservesSeparateMaterialsForMultiplePrimitives) {
+  auto source = fixture();
+  auto& primitives = source.meshes[0].primitives;
+  auto second = primitives.front();
+  second.attributes.erase("NORMAL");
+  second.material = -1;
+  primitives.push_back(std::move(second));
+  const auto mesh = gz_cesium::prepareMesh(source, glm::dmat4(1.), glm::dmat4(1.), directory, 7);
+  ASSERT_EQ(mesh->visuals.size(), 2u);
+  EXPECT_NE(mesh->visuals[0].uri, mesh->visuals[1].uri);
+  EXPECT_FALSE(mesh->visuals[0].texture.empty());
+  EXPECT_TRUE(mesh->visuals[1].texture.empty());
+  unsigned indices = 0;
+  for (const auto& visual : mesh->visuals) {
+    EXPECT_NE(visual.uri, mesh->uri);
+    const auto* part = gz::common::MeshManager::Instance()->Load(visual.uri.string());
+    ASSERT_NE(part, nullptr);
+    EXPECT_EQ(part->SubMeshCount(), 1u);
+    EXPECT_EQ(part->NormalCount(), part->VertexCount());
+    indices += part->IndexCount();
+    gz::common::MeshManager::Instance()->RemoveMesh(visual.uri.string());
+  }
+  EXPECT_EQ(indices, 3 * mesh->triangles.size());
 }
 
 TEST_F(MeshTest, UnlitTexturesUseEmissionWhilePhysicsKeepsTheSameTriangles) {
@@ -145,14 +202,10 @@ TEST_F(MeshTest, UnlitTexturesUseEmissionWhilePhysicsKeepsTheSameTriangles) {
   const auto* workflow = material->PbrMaterial()->Workflow(sdf::PbrWorkflowType::METAL);
   ASSERT_NE(workflow, nullptr);
   EXPECT_EQ(workflow->EmissiveMap(), mesh->visuals[0].texture.string());
+  EXPECT_EQ(mesh->visuals[0].uri, mesh->uri);
   const auto* full = gz::common::MeshManager::Instance()->Load(mesh->uri.string());
-  const auto* part = gz::common::MeshManager::Instance()->Load(mesh->visuals[0].uri.string());
   ASSERT_NE(full, nullptr);
-  ASSERT_NE(part, nullptr);
-  EXPECT_EQ(full->IndexCount(), part->IndexCount());
-  EXPECT_EQ(full->Min(), part->Min());
-  EXPECT_EQ(full->Max(), part->Max());
+  EXPECT_EQ(full->IndexCount(), 3 * mesh->triangles.size());
   gz::common::MeshManager::Instance()->RemoveMesh(mesh->uri.string());
-  gz::common::MeshManager::Instance()->RemoveMesh(mesh->visuals[0].uri.string());
 }
 }  // namespace

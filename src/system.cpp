@@ -128,7 +128,7 @@ class Resources final : public cs::IPrepareRendererResources {
       // this geometry before its URI and the server's CPU cache are retired.
       gz::common::MeshManager::Instance()->RemoveMesh(entry.mesh->uri.string());
       for (const auto& visual : entry.mesh->visuals)
-        gz::common::MeshManager::Instance()->RemoveMesh(visual.uri.string());
+        if (visual.uri != entry.mesh->uri) gz::common::MeshManager::Instance()->RemoveMesh(visual.uri.string());
       std::error_code error;
       std::filesystem::remove_all(entry.mesh->directory, error);
       ++collected;
