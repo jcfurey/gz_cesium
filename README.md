@@ -128,17 +128,25 @@ See `worlds/local_tiles.world` and `worlds/caltech.world` for examples.
 | `stream_radius` | Native selection radius around vehicles, default 150 m. Bounding volumes may straddle the boundary. |
 | `contact_radius` | Retain settled local contact tiles near vehicles, default 15 m. |
 | `maximum_screen_space_error` | Native LOD threshold: default 4, Caltech 2. |
-| `maximum_simultaneous_tile_loads` | Native loading limit, default 8, shared across configured ion layers. |
-| `maximum_cached_bytes` | Native cache target, default 256 MiB, shared across layers. |
+| `maximum_simultaneous_tile_loads` | Native loading slots, default 8, shared across configured ion layers. A smaller budget than the layer count gives each layer one slot and logs a warning. |
+| `maximum_cached_bytes` | Native cache target, default 256 MiB, shared across ion layers. |
+| `overlay_tileset_url` | Optional additional 3D tilesets. Each gets its own 64 MiB cache target and the configured load limit. |
 | `update_interval` | Wall-clock selection period, default 0.2 seconds, including while paused. |
 | `wait_for_terrain` | Pause startup until settled mesh coverage exists under every vehicle footprint. |
 | `place_on_ground` | Initially add terrain height to each model's Z. Disable for pre-sampled absolute spawn poses. |
 
 Each vehicle contributes six surrounding views and a downward contact view.
-Local collision tiles are pinned after selection settles; their matching
-visuals remain pinned too, avoiding overlapping parent/child contact surfaces.
-Pins expire as vehicles move away. Conversion runs in worker threads; entity
-creation/removal happens on Gazebo's update thread. Retired CPU meshes and
+Startup requires a loaded root for every configured layer. For each followed
+vehicle the plugin checks ground at the center and corners of a 2 × 1.4 m
+rectangle rotated by the vehicle heading. These five samples do not guarantee
+continuous support between the corners or coverage of a larger vehicle.
+
+After selection settles, the plugin pins nearby collision tiles together
+with their visuals. Additive parents coexist with their children. When a pin
+prevents a coarser replacement tile from loading into Gazebo, nearby siblings
+remain visible and collidable until refinement changes or the pin expires.
+Conversion runs in worker threads. Gazebo creates and removes entities on its
+update thread. Retired CPU meshes and
 temporary DAE/PNG files are released after a grace period; the private tile
 directory is removed on normal shutdown. Texture basenames are unique across
 tiles and systems because Ogre caches images by basename.
@@ -146,7 +154,10 @@ tiles and systems because Ogre caches images by basename.
 JSON status is published on `/world/<world>/cesium/status` and atomically
 written to `GZ_CESIUM_STATUS_FILE` (default: `status.json` inside the private
 tile directory). It includes readiness, load progress, active/pinned tiles,
-local geometry paths/counts, credits and preparation errors. Native diagnostics
+local geometry paths/counts, credits and preparation errors. The `origin`
+object records latitude and longitude in degrees and ellipsoid height in
+meters. The `world` frame uses east, north, up axes. Match this origin to the
+survey before reusing geometry in another simulator. Native diagnostics
 redact authentication query values and JWTs.
 
 ## Streaming illumination
@@ -161,8 +172,9 @@ together within their Gazebo partition. The transport services are
 `/cesium/lighting/set_enabled` (Boolean → Boolean acknowledgement).
 
 Gazebo's built-in sensor GI builds its voxel field once. Streamed geometry
-requires later refreshes. The controller tracks visual identities and static
-poses, so replacing tiles with the same total count also invalidates lighting.
+requires later refreshes. The controller tracks static visual IDs, poses and
+scales, so replacing tiles with the same total count also invalidates lighting.
+It turns off the field when no static geometry remains.
 It waits for 0.5 seconds of quiet, limits rebuilds to once every two seconds,
 and refreshes within four seconds during continuous streaming. Unchanged
 geometry does not trigger rebuilds. Lighting resources are released on the
@@ -203,10 +215,11 @@ for the underlying techniques.
 
 ## Validation and limits
 
-Nine C++ tests cover ENU/node/up-axis transforms, portable textures,
+C++ cases cover ENU/node/up-axis transforms, portable textures, invalid
+normals and texture coordinates, mixed refinement modes, rotated footprints,
 resource-name isolation, reflected winding, malformed indices, empty tile
 hierarchies, unlit material export, transient GET recovery, permanent failures
-and bounded retry shutdown. Seven HTTP tests cover separate caches,
+and bounded retry shutdown. HTTP cases cover separate caches,
 warm reuse, corrupt-transfer retries, reconnection, resource restrictions,
 eviction and texture conversion. `tools/ci` builds the pinned dependency and
 configures, builds, installs and tests a fresh package build; the GitHub Actions

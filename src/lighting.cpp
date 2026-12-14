@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gz_cesium/lighting.hpp"
+#include "gz_cesium/status.hpp"
 #include <gz/common/Console.hh>
 #include <gz/rendering/GlobalIlluminationVct.hh>
 #include <gz/rendering/RenderingIface.hh>
 #include <gz/rendering/RenderEngine.hh>
 #include <gz/rendering/Scene.hh>
 #include <gz/rendering/Visual.hh>
-#include <filesystem>
 #include <cmath>
-#include <fstream>
 #include <functional>
 #include <sstream>
 #include <stdexcept>
@@ -26,8 +25,12 @@ Lighting::Lighting(LightingOptions options, std::string label, std::string statu
     : options_(options), label_(std::move(label)), status_(std::move(status)) { options_.validate(); }
 Lighting::~Lighting() = default;
 void Lighting::reset() {
-  if (auto scene=scene_.lock(); scene && gi_) scene->SetActiveGlobalIllumination(nullptr);
-  gi_.reset(); scene_.reset(); active_=false;
+  if (auto scene=scene_.lock(); scene && active_) scene->SetActiveGlobalIllumination(nullptr);
+  gi_.reset(); scene_.reset(); active_=false; failed_=false;
+  signature_=builtSignature_=0;
+  bounceVisuals_=0;
+  built_={};
+  changed_=dirty_=Clock::now();
 }
 void Lighting::status(bool active, std::size_t visuals) {
   if (status_.empty() || Clock::now()-reported_<std::chrono::seconds(1)) return;
@@ -41,19 +44,21 @@ void Lighting::status(bool active, std::size_t visuals) {
        << ",\"resolution\":[" << options_.resolution[0] << ',' << options_.resolution[1] << ',' << options_.resolution[2]
        << "],\"bounces\":" << options_.bounces << ",\"static_bounce_geometry\":true}\n";
   try {
-    const std::filesystem::path path(status_);
-    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
-    { std::ofstream out(status_+".tmp"); out << json.str(); }
-    std::filesystem::rename(status_+".tmp",status_);
+    writeStatus(status_, json.str());
   } catch (const std::exception& error) { gzwarn << "[gz_cesium] GI status: " << error.what() << '\n'; }
 }
 void Lighting::update(bool enabled) {
   if (failed_) { status(false,0); return; }
+  // An inactive renderer needs a scene scan only for the status snapshot.
+  if (!enabled && !active_ && (status_.empty() || Clock::now()-reported_<std::chrono::seconds(1))) return;
   auto* engine=gz::rendering::engine("ogre2");
   if (!engine || engine->SceneCount()==0) return;
   auto scene=engine->SceneByIndex(0);
   if (!scene) return;
-  scene_=scene;
+  if (scene_.lock() != scene) {
+    reset();
+    scene_=scene;
+  }
   std::uint64_t signature=0;
   std::size_t visuals=0;
   bounceVisuals_=0;
@@ -65,19 +70,20 @@ void Lighting::update(bool enabled) {
     // otherwise a STATIC_VISUALS-only voxelization contains no terrain.
     if (visual->Name().find("cesium_tile_")!=std::string::npos && !visual->Static()) visual->SetStatic(true);
     if (!visual->GeometryCount()) continue;
-    if (visual->Static()) ++bounceVisuals_;
     ++visuals;
+    if (!visual->Static()) continue;
+    ++bounceVisuals_;
     // IDs detect replacements even when the total count stays constant. Pose
     // changes matter for static bounce geometry; robot motion needs no rebuild.
     std::uint64_t hash=std::hash<std::string>{}(visual->Name());
     hash ^= std::uint64_t(visual->Id())*1099511628211ULL;
     hash ^= visual->GeometryCount()*16777619ULL;
-    if (visual->Static()) {
-      const auto pose=visual->WorldPose();
-      for (const auto value : {pose.Pos().X(),pose.Pos().Y(),pose.Pos().Z(),
-                              pose.Rot().W(),pose.Rot().X(),pose.Rot().Y(),pose.Rot().Z()})
-        hash ^= std::hash<double>{}(value)+0x9e3779b97f4a7c15ULL+(hash<<6)+(hash>>2);
-    }
+    const auto pose=visual->WorldPose();
+    const auto scale=visual->WorldScale();
+    for (const auto value : {pose.Pos().X(),pose.Pos().Y(),pose.Pos().Z(),
+                            pose.Rot().W(),pose.Rot().X(),pose.Rot().Y(),pose.Rot().Z(),
+                            scale.X(),scale.Y(),scale.Z()})
+      hash ^= std::hash<double>{}(value)+0x9e3779b97f4a7c15ULL+(hash<<6)+(hash>>2);
     signature ^= hash;
   }
   const auto now=Clock::now();
@@ -85,14 +91,14 @@ void Lighting::update(bool enabled) {
     if (signature_==builtSignature_) dirty_=now;
     signature_=signature; changed_=now;
   }
-  if (!enabled) {
+  if (!enabled || !bounceVisuals_) {
     if (active_) { scene->SetActiveGlobalIllumination(nullptr); active_=false; }
     status(false,visuals); return;
   }
   const bool settled=std::chrono::duration<double>(now-changed_).count()>=options_.settleTime;
   const bool overdue=now-dirty_>=std::chrono::seconds(4);
   const bool interval=std::chrono::duration<double>(now-built_).count()>=options_.rebuildInterval;
-  if (visuals && interval && (settled || overdue) && (signature_!=builtSignature_ || !active_)) {
+  if (interval && (settled || overdue) && (signature_!=builtSignature_ || !active_)) {
     try {
       if (!gi_) {
         gi_=scene->CreateGlobalIlluminationVct();

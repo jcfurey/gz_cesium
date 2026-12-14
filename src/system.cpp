@@ -2,6 +2,8 @@
 #include "gz_cesium/mesh.hpp"
 #include "gz_cesium/coverage.hpp"
 #include "gz_cesium/model.hpp"
+#include "gz_cesium/pinned_selection.hpp"
+#include "gz_cesium/status.hpp"
 #include "gz_cesium/task_pool.hpp"
 #include "gz_cesium/credentials.hpp"
 #include "gz_cesium/retry_accessor.hpp"
@@ -41,8 +43,9 @@
 #include <sdf/Model.hh>
 #include <sdf/Visual.hh>
 #include <spdlog/sinks/base_sink.h>
+#include <algorithm>
 #include <chrono>
-#include <fstream>
+#include <cmath>
 #include <map>
 #include <regex>
 #include <set>
@@ -177,6 +180,10 @@ class CesiumSystem final : public gz::sim::System,
     events_ = &events;
     creator_ = std::make_unique<gz::sim::SdfEntityCreator>(ecm, events);
     try {
+      statusFile_ = environment("GZ_CESIUM_STATUS_FILE");
+      const auto* name = ecm.Component<gz::sim::components::Name>(world_);
+      if (!name) throw std::runtime_error("Cesium requires a named Gazebo world");
+      publisher_ = node_.Advertise<gz::msgs::StringMsg>("/world/"+name->Data()+"/cesium/status");
       static std::once_flag registered;
       std::call_once(registered, Cesium3DTilesContent::registerAllTileContentTypes);
       const double latitude = sdf->Get<double>("latitude", 32.3645).first;
@@ -191,6 +198,7 @@ class CesiumSystem final : public gz::sim::System,
           !std::isfinite(radius_) || radius_ < 1 || radius_ > 1000 ||
           !std::isfinite(interval_) || interval_ < .02 || interval_ > 5.)
         throw std::runtime_error("Invalid Cesium origin, contact radius or update interval");
+      origin_ = Origin{latitude, longitude, height};
       enuToEcef_ = enuToEcef(latitude, longitude, height);
       if (sdf->HasElement("follow_model")) {
         auto follow = sdf->GetElementImpl("follow_model");
@@ -201,11 +209,12 @@ class CesiumSystem final : public gz::sim::System,
       }
       std::string root = environment("GZ_CESIUM_ASSET_DIR");
       if (root.empty()) root = std::filesystem::temp_directory_path().string();
-      assetDirectory_ = std::filesystem::path(root) / ("gz_cesium_" + std::to_string(getpid()) +
+      const auto directory = std::filesystem::absolute(root) / ("gz_cesium_" + std::to_string(getpid()) +
           "_" + std::to_string(Clock::now().time_since_epoch().count()));
-      std::filesystem::create_directories(assetDirectory_);
+      if (!std::filesystem::create_directories(directory))
+        throw std::runtime_error("Cesium asset directory already exists");
+      assetDirectory_ = directory;
       std::filesystem::permissions(assetDirectory_, std::filesystem::perms::owner_all);
-      statusFile_ = environment("GZ_CESIUM_STATUS_FILE");
       if (statusFile_.empty()) statusFile_ = (assetDirectory_/"status.json").string();
       auto logger = std::make_shared<spdlog::logger>("gz_cesium", std::make_shared<LogSink>());
       pool_ = std::make_shared<TaskPool>(4);
@@ -263,12 +272,21 @@ class CesiumSystem final : public gz::sim::System,
         while (layer) { ids.push_back(layer->Get<uint64_t>()); layer = layer->GetNextElement("ion_asset_id"); }
         if (ids.empty()) ids.push_back(2275207);
         if (ids.size() > 4) throw std::runtime_error("At most four Cesium ion layers are supported");
-        options.maximumCachedBytes /= static_cast<int64_t>(ids.size());
+        // Native applies these options per tileset. Distribute the aggregate
+        // budgets, giving each layer at least one slot so it can make progress.
+        const auto layers = static_cast<unsigned>(ids.size());
+        const auto loads = std::max(options.maximumSimultaneousTileLoads, layers);
+        if (loads != options.maximumSimultaneousTileLoads)
+          gzwarn << "[gz_cesium] Using one load slot per ion layer (" << layers << " total)\n";
+        auto layerOptions = options;
+        layerOptions.maximumCachedBytes /= layers;
         source_ = "ion";
-        for (const auto id : ids) {
+        for (unsigned i = 0; i < layers; ++i) {
+          const auto id = ids[i];
           if (id == 0 || id > uint64_t(std::numeric_limits<int64_t>::max()))
             throw std::runtime_error("ion_asset_id must be positive");
-          tilesets_.push_back(std::make_unique<cs::Tileset>(externals, static_cast<int64_t>(id), token, options));
+          layerOptions.maximumSimultaneousTileLoads = loads / layers + (i < loads % layers);
+          tilesets_.push_back(std::make_unique<cs::Tileset>(externals, static_cast<int64_t>(id), token, layerOptions));
           source_ += ":" + std::to_string(id);
         }
       }
@@ -283,8 +301,6 @@ class CesiumSystem final : public gz::sim::System,
           overlay = overlay->GetNextElement("overlay_tileset_url");
         }
       }
-      const auto worldName = ecm.Component<gz::sim::components::Name>(world_)->Data();
-      publisher_ = node_.Advertise<gz::msgs::StringMsg>("/world/"+worldName+"/cesium/status");
       gzmsg << "[gz_cesium] Streaming " << source_ << "; status: " << statusFile_ << '\n';
       if (waitForTerrain_) events_->Emit<gz::sim::events::Pause>(true);
     } catch (const std::exception& error) {
@@ -307,9 +323,10 @@ class CesiumSystem final : public gz::sim::System,
           [&](const gz::sim::Entity& entity, const auto*, const auto* name, const auto* isStatic) {
         if (!isStatic->Data() && (followNames_.empty() || followNames_.contains(name->Data()))) {
           const auto p = gz::sim::worldPose(entity, ecm).Pos();
+          if (!p.IsFinite()) throw std::runtime_error("Non-finite Cesium model position: " + name->Data());
           coverage_.observe(name->Data());
           anchors.emplace(entity, glm::dvec3(p.X(), p.Y(), p.Z()));
-          initialClearance_.try_emplace(entity, p.Z());
+          if (!ready_ && placeOnGround_) initialClearance_.try_emplace(entity, p.Z());
         }
         return true;
       });
@@ -337,32 +354,36 @@ class CesiumSystem final : public gz::sim::System,
       async_->dispatchMainThreadTasks();
       std::vector<cs::Tile::ConstPointer> selected;
       progress_ = 100.;
-      for (auto& tileset : tilesets_) {
+      for (std::size_t layer = 0; layer < tilesets_.size(); ++layer) {
+        auto& tileset = tilesets_[layer];
         const auto& update = tileset->updateViewGroup(tileset->getDefaultViewGroup(), views, interval_);
         selected.insert(selected.end(), update.tilesToRenderThisFrame.begin(), update.tilesToRenderThisFrame.end());
         async_->dispatchMainThreadTasks();
         tileset->loadTiles();
-        progress_ = std::min(progress_, double(tileset->computeLoadProgress()));
+        // Native resolves the root event on failure as well as on success.
+        // A different layer's coverage must never hide a failed root.
+        if (!tileset->getRootTile()) {
+          progress_ = 0.;
+          if (tileset->getRootTileAvailableEvent().isReady())
+            throw std::runtime_error("Failed to load Cesium tileset root for layer " + std::to_string(layer + 1));
+        } else {
+          const double progress = tileset->computeLoadProgress();
+          progress_ = std::isfinite(progress) ? std::min(progress_, progress) : 0.;
+        }
       }
       std::erase_if(pins_, [&](const auto& pin) {
         return std::none_of(anchors.begin(), anchors.end(), [&](const auto& anchor) {
           return pin.second.mesh->near(anchor.second, radius_*1.5);
         });
       });
+      PinnedSelection selection;
+      for (const auto& [pointer, record] : pins_) selection.pin(*pointer);
       std::map<const cs::Tile*, TileRecord> wanted;
       for (const auto& tile : selected) {
         const auto* content = tile->getContent().getRenderContent();
         if (!content || !content->getRenderResources()) continue;
         const auto mesh = static_cast<Resource*>(content->getRenderResources())->mesh;
-        if (!mesh) continue;
-        bool overlapsPin = false;
-        for (const auto& [pointer, pin] : pins_) {
-          if (pointer != tile.get() && (ancestor(pointer, tile.get()) || ancestor(tile.get(), pointer))) {
-            overlapsPin = true;
-            break;
-          }
-        }
-        if (overlapsPin) continue;
+        if (!mesh || !selection.select(*tile)) continue;
         wanted.emplace(tile.get(), TileRecord{tile, mesh, gz::sim::kNullEntity});
       }
       std::set<std::uint64_t> selectedIds;
@@ -386,17 +407,30 @@ class CesiumSystem final : public gz::sim::System,
               })) pins_.try_emplace(pointer, record);
         }
       }
-      for (const auto& [pointer, record] : pins_) wanted.try_emplace(pointer, record);
+      // Keep nearby siblings as well as the pinned child if a whole branch
+      // coarsens. Otherwise suppressing the parent opens holes around the pin.
+      for (const auto& [pointer, record] : active_) {
+        if (selection.retainPrevious(*pointer) &&
+            std::any_of(anchors.begin(), anchors.end(), [&](const auto& anchor) {
+              return record.mesh->near(anchor.second, range_->radius);
+            })) wanted.try_emplace(pointer, record);
+      }
+      for (const auto& [pointer, record] : pins_) wanted.insert_or_assign(pointer, record);
       for (auto& [pointer, record] : wanted) {
         const auto found = active_.find(pointer);
-        if (found != active_.end()) record.entity = found->second.entity;
+        if (found != active_.end() && found->second.mesh == record.mesh) record.entity = found->second.entity;
         else {
           record.entity = createTile(*record.mesh);
           ++created_;
         }
       }
-      for (const auto& [pointer, record] : active_)
-        if (!wanted.contains(pointer)) { creator_->RequestRemoveEntity(record.entity); ++removed_; }
+      for (const auto& [pointer, record] : active_) {
+        const auto replacement = wanted.find(pointer);
+        if (replacement == wanted.end() || replacement->second.entity != record.entity) {
+          creator_->RequestRemoveEntity(record.entity);
+          ++removed_;
+        }
+      }
       active_ = std::move(wanted);
       resources_->collect();
       if (!ready_) {
@@ -404,9 +438,9 @@ class CesiumSystem final : public gz::sim::System,
         std::map<gz::sim::Entity, double> heights;
         for (const auto& [entity, anchor] : anchors) {
           if (!covered) break;
-          auto ground = heightAt(anchor.x, anchor.y);
-          for (const auto& offset : {glm::dvec2(-1,-.7), glm::dvec2(-1,.7), glm::dvec2(1,-.7), glm::dvec2(1,.7)})
-            covered &= heightAt(anchor.x+offset.x, anchor.y+offset.y).has_value();
+          const auto yaw = gz::sim::worldPose(entity, ecm).Rot().Yaw();
+          const auto ground = footprintHeight(anchor.x, anchor.y, yaw,
+              [this](double x, double y) { return heightAt(x, y); });
           if (!ground) covered = false;
           else heights.emplace(entity, *ground);
         }
@@ -416,6 +450,7 @@ class CesiumSystem final : public gz::sim::System,
             pose.Pos().Z(height + initialClearance_.at(entity));
             gz::sim::Model(entity).SetWorldPoseCmd(ecm, pose);
           }
+          initialClearance_.clear();
           ready_ = true;
           gzmsg << "[gz_cesium] Terrain READY: " << active_.size() << " mesh tiles; "
                 << anchors.size() << " vehicles covered\n";
@@ -441,10 +476,6 @@ class CesiumSystem final : public gz::sim::System,
     const auto* value = std::getenv(key);
     return value ? value : "";
   }
-  static bool ancestor(const cs::Tile* parent, const cs::Tile* child) {
-    for (auto* tile = child->getParent(); tile; tile = tile->getParent()) if (tile == parent) return true;
-    return false;
-  }
   std::optional<double> heightAt(double x, double y) const {
     std::optional<double> highest;
     for (const auto& [pointer, record] : active_) {
@@ -456,6 +487,7 @@ class CesiumSystem final : public gz::sim::System,
   gz::sim::Entity createTile(const TileMesh& mesh) {
     const auto model = tileModel(mesh);
     const auto entity = creator_->CreateEntities(&model);
+    if (entity == gz::sim::kNullEntity) throw std::runtime_error("Cannot create Cesium tile entity");
     creator_->SetParent(entity, world_);
     return entity;
   }
@@ -464,7 +496,16 @@ class CesiumSystem final : public gz::sim::System,
     rapidjson::Writer<rapidjson::StringBuffer> out(buffer);
     out.StartObject();
     out.Key("schema"); out.Int(1);
-    out.Key("ready"); out.Bool(ready_);
+    out.Key("ready"); out.Bool(ready_ && error_.empty());
+    if (origin_) {
+      out.Key("axes"); out.String("east,north,up");
+      out.Key("frame"); out.String("world");
+      out.Key("origin"); out.StartObject();
+      out.Key("latitude"); out.Double(origin_->latitude);
+      out.Key("longitude"); out.Double(origin_->longitude);
+      out.Key("ellipsoid_height"); out.Double(origin_->height);
+      out.EndObject();
+    }
     out.Key("missing_follow_models"); out.StartArray();
     for (const auto& name : coverage_.missing()) out.String(name.c_str());
     out.EndArray();
@@ -475,7 +516,7 @@ class CesiumSystem final : public gz::sim::System,
     out.Key("pinned_tiles"); out.Uint64(pins_.size());
     out.Key("created_tiles"); out.Uint64(created_);
     out.Key("removed_tiles"); out.Uint64(removed_);
-    out.Key("stream_radius"); out.Double(range_ ? range_->radius : 0.);
+    out.Key("stream_radius"); out.Double(range_ && std::isfinite(range_->radius) ? range_->radius : 0.);
     out.Key("layers"); out.Uint64(tilesets_.size());
     out.Key("preparation_failures"); out.Uint(resources_ ? unsigned(resources_->failures) : 0);
     out.Key("network_requests"); out.Uint64(accessor_ ? accessor_->requests.load() : 0);
@@ -535,11 +576,13 @@ class CesiumSystem final : public gz::sim::System,
     const auto text = std::string(buffer.GetString(), buffer.GetSize());
     if (publisher_) { gz::msgs::StringMsg message; message.set_data(text); publisher_.Publish(message); }
     if (!statusFile_.empty()) {
-      const auto target = std::filesystem::path(statusFile_);
-      std::filesystem::create_directories(target.parent_path());
-      const auto temporary = statusFile_+".tmp";
-      { std::ofstream output(temporary); output << text << '\n'; }
-      std::filesystem::rename(temporary, target);
+      try {
+        writeStatus(statusFile_, text);
+        statusWriteFailed_ = false;
+      } catch (const std::exception& error) {
+        if (!statusWriteFailed_) gzwarn << "[gz_cesium] Cannot write status " << statusFile_ << ": " << error.what() << '\n';
+        statusWriteFailed_ = true;
+      }
     }
   }
   gz::sim::Entity world_{};
@@ -556,6 +599,8 @@ class CesiumSystem final : public gz::sim::System,
   std::map<gz::sim::Entity, double> initialClearance_;
   std::set<std::string> followNames_;
   std::set<std::uint64_t> previousSelection_;
+  struct Origin { double latitude, longitude, height; };
+  std::optional<Origin> origin_;
   glm::dmat4 enuToEcef_{1.};
   std::filesystem::path assetDirectory_;
   std::string source_, error_, statusFile_;
@@ -564,6 +609,7 @@ class CesiumSystem final : public gz::sim::System,
   Clock::time_point lastUpdate_{};
   double radius_{15.}, interval_{.2}, progress_{};
   bool waitForTerrain_{true}, placeOnGround_{true}, ready_{};
+  bool statusWriteFailed_{};
   StartupCoverage coverage_;
   unsigned selectionStable_{};
   std::uint64_t created_{}, removed_{};
