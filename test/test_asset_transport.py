@@ -80,7 +80,9 @@ class AssetTransportTests(unittest.TestCase):
         self.assertIsNone(self.cache.manifest())
         self.status['progress'] = 99.
         self.status_path.write_text(json.dumps(self.status))
-        self.cache.localize(self.cache.manifest())
+        with patch('asset_transport.os.utime') as touch:
+            self.cache.localize(self.cache.manifest())
+            touch.assert_not_called()
         self.assertEqual(self.registry.metrics()['asset_requests'], count)
         self.assertGreater(self.cache.counters['cache_hits'], 0)
 
@@ -143,8 +145,12 @@ class AssetTransportTests(unittest.TestCase):
         with Image.open(image_path) as image: self.assertEqual(image.size, (32,64))
         self.assertEqual(texture.read_bytes(), source)
         Image.new('RGBA', (128,256), (20,150,70,120)).save(texture)
-        self.server.registry = AssetRegistry(self.status_path, self.registry.session, texture_size=64)
+        # The source DAE is unchanged. Its embedded content-addressed image
+        # reference must change without a server or registry restart.
+        previous_mesh = manifest['geometry'][0]['uri']
         manifest = self.cache.manifest()
+        self.assertIsNotNone(manifest)
+        self.assertNotEqual(manifest['geometry'][0]['uri'], previous_mesh)
         self.cache.localize(manifest)
         images = [name for name in manifest['assets'] if name.endswith('.png')]
         self.assertTrue(images)

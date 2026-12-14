@@ -86,8 +86,9 @@ ros2 run gz_cesium cesium_markers.py --status "$GZ_CESIUM_STATUS_FILE"
 rviz2 -d "$(ros2 pkg prefix gz_cesium)/share/gz_cesium/config/cesium.rviz"
 ```
 
-The publisher mirrors active mesh resources onto `/cesium/tiles`, removes
-retired markers, and preserves source credits as visible text and on
+The publisher sends the complete active scene on `/cesium/tiles` when a
+viewer connects or a tile URI or credit changes. It removes retired markers
+and preserves source credits as visible text and on
 `/cesium/credits`. Use this view to display the native source attributions;
 a Gazebo GUI attribution overlay is not implemented yet. Local mode uses
 temporary file URIs. For a viewer on another machine, run the asset service
@@ -102,8 +103,9 @@ ros2 run gz_cesium cesium_markers.py --remote http://SIMULATOR:8899 \
   --cache-dir "$HOME/.cache/gz_cesium"
 ```
 
-The service exports only referenced assets, with content hashes, gzip and ETags;
-it does not export source credentials or proxy provider requests. The viewer
+The service exports referenced assets with content hashes, gzip and ETags.
+A texture change invalidates the referring Collada file even if the source
+mesh did not change. The service keeps source credentials local. The viewer
 verifies downloads, retains its last good scene during connection errors, and
 reuses unchanged files after reconnecting. The server/client cache targets are
 64/256 MiB; active resources are retained even if they exceed those targets.

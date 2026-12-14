@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 
 import rclpy
 from rclpy.clock import Clock, ClockType
+from rclpy.event_handler import PublisherEventCallbacks
 from rclpy.executors import ExternalShutdownException
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import String
@@ -52,16 +53,26 @@ def main():
     node = rclpy.create_node('cesium_rviz_meshes')
     qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     base = args.topic.rsplit('/', 1)[0]
-    publisher = node.create_publisher(MarkerArray, args.topic, qos)
+    refresh = True
+
+    def matched(event):
+        nonlocal refresh
+        # RViz can use volatile durability. Send the entire active scene
+        # again on a new match, including a viewer that reconnects.
+        if event.current_count_change > 0:
+            refresh = True
+
+    publisher = node.create_publisher(MarkerArray, args.topic, qos,
+                                      event_callbacks=PublisherEventCallbacks(matched=matched))
     credits = node.create_publisher(String, base+'/credits', qos)
     metrics = node.create_publisher(String, base+'/metrics', qos)
     descriptions, description_text = {}, {}
-    previous = set()
+    previous = {}
     previous_credits = None
     previous_status = None
 
     def update():
-        nonlocal previous, previous_credits, previous_status
+        nonlocal previous, previous_credits, previous_status, refresh
         if args.watch_pid and process_token(args.watch_pid) != owner:
             rclpy.try_shutdown()
             return
@@ -83,15 +94,26 @@ def main():
             if description_text.get(name) != text:
                 descriptions[name].publish(String(data=text))
                 description_text[name] = text
-        markers, current = [], set()
-        stamp = node.get_clock().now().to_msg()
+        current = {}
         for tile in status.get('geometry', []):
             path = Path(tile['uri'])
-            if not path.is_file():
-                continue
+            if path.is_file():
+                current[tile['id']] = path
+        text = CreditText()
+        for credit in status.get('credits', []):
+            text.feed(credit)
+            text.parts.append(' | ')
+        attribution = ' '.join(' '.join(text.parts).split()).strip(' |')
+        if '2275207' in status.get('source', '').split(':') and 'Google' not in attribution:
+            attribution = 'Google Maps | '+attribution
+        if not refresh and current == previous and attribution == previous_credits:
+            return
+        markers = []
+        stamp = node.get_clock().now().to_msg()
+        for tile_id, path in current.items():
             marker = Marker()
             marker.header.frame_id, marker.header.stamp = args.frame, stamp
-            marker.ns, marker.id = 'cesium_tiles', tile['id']
+            marker.ns, marker.id = 'cesium_tiles', tile_id
             marker.type, marker.action = Marker.MESH_RESOURCE, Marker.ADD
             marker.pose.orientation.w = 1.
             marker.scale.x = marker.scale.y = marker.scale.z = 1.
@@ -99,20 +121,11 @@ def main():
             marker.mesh_resource = path.resolve().as_uri()
             marker.mesh_use_embedded_materials = True
             markers.append(marker)
-            current.add(marker.id)
-        for retired in previous-current:
+        for retired in previous.keys() - current.keys():
             marker = Marker()
             marker.header.frame_id, marker.header.stamp = args.frame, stamp
             marker.ns, marker.id, marker.action = 'cesium_tiles', retired, Marker.DELETE
             markers.append(marker)
-        previous = current
-        text = CreditText()
-        for credit in status.get('credits', []):
-            text.feed(credit)
-            text.parts.append(' | ')
-        attribution = ' '.join(' '.join(text.parts).split()).strip(' |')
-        if status.get('source') == 'ion:2275207' and 'Google' not in attribution:
-            attribution = 'Google Maps | '+attribution
         if attribution:
             label = Marker()
             label.header.frame_id, label.header.stamp = args.frame, stamp
@@ -123,7 +136,14 @@ def main():
             label.color.r = label.color.g = label.color.b = label.color.a = 1.
             label.text = '\n'.join(textwrap.wrap(attribution, width=100))
             markers.append(label)
+        elif previous_credits:
+            label = Marker()
+            label.header.frame_id, label.header.stamp = args.frame, stamp
+            label.ns, label.id, label.action = 'cesium_credits', 0, Marker.DELETE
+            markers.append(label)
         publisher.publish(MarkerArray(markers=markers))
+        previous = current
+        refresh = False
         if attribution != previous_credits:
             credits.publish(String(data=attribution))
             previous_credits = attribution

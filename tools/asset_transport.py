@@ -15,7 +15,6 @@ import os
 from pathlib import Path
 import re
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -32,6 +31,10 @@ MAX_ASSET = 64*1024*1024
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def file_signature(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 def local_path(value, parent=None):
@@ -73,9 +76,13 @@ class AssetRegistry:
     def register(self, path, seen):
         path = Path(path).resolve()
         stat = path.stat()
-        key = str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size
-        cached = self.files.get(key)
-        if cached in self.assets and all(name in self.assets for name in self.assets[cached]['dependencies']):
+        signature = file_signature(stat)
+        previous, cached, images = self.files.get(path, (None, None, ()))
+        # A Collada URI depends on the bytes of the rewritten textures too.
+        # Reuse the encoded mesh only while those sources remain unchanged.
+        if (previous == signature and cached in self.assets
+                and all(name in self.assets for name in self.assets[cached]['dependencies'])
+                and all(file_signature(image.stat()) == stamp for image, stamp in images)):
             seen.add(cached)
             seen.update(self.assets[cached]['dependencies'])
             self.assets.move_to_end(cached)
@@ -98,12 +105,17 @@ class AssetRegistry:
                     extension = '.png'
                 data = output.getvalue()
         dependencies = []
+        images = []
         if extension == '.dae':
             root = ET.fromstring(data)
             for image in root.findall('.//{*}library_images/{*}image/{*}init_from'):
                 if not image.text:
                     continue
-                resource = self.register(local_path(image.text, path.parent), seen)
+                texture = local_path(image.text, path.parent)
+                if texture.suffix.lower() not in {'.png', '.jpg', '.jpeg'}:
+                    raise ValueError('Unsupported Collada texture format')
+                resource = self.register(texture, seen)
+                images.append((texture, self.files[texture][0]))
                 image.text = resource
                 dependencies.append(resource)
             data = ET.tostring(root, encoding='utf-8', xml_declaration=True)
@@ -113,7 +125,7 @@ class AssetRegistry:
         self.assets[name] = dict(data=gzip.compress(data, compresslevel=3, mtime=0), size=len(data),
                                  media_type=mimetypes.guess_type('asset'+extension)[0] or 'application/octet-stream',
                                  dependencies=dependencies)
-        self.files[key] = name
+        self.files[path] = signature, name, images
         seen.add(name)
         return name
 
@@ -123,10 +135,12 @@ class AssetRegistry:
             seen = set()
             geometry = []
             for tile in status.get('geometry', []):
+                resources = set()
                 try:
-                    asset = self.register(local_path(tile['uri']), seen)
+                    asset = self.register(local_path(tile['uri']), resources)
                 except FileNotFoundError:
                     continue  # A native retirement raced this status read.
+                seen.update(resources)
                 item = {key: value for key, value in tile.items() if key not in {'uri', 'visuals'}}
                 item['uri'] = '/assets/'+asset
                 geometry.append(item)
@@ -168,7 +182,7 @@ class AssetRegistry:
                 if key in seen: continue
                 size -= len(self.assets.pop(key)['data'])
                 self.counters['evictions'] += 1
-            self.files = {key: asset for key, asset in self.files.items() if asset in self.assets}
+            self.files = {path: entry for path, entry in self.files.items() if entry[1] in self.assets}
             status['assets'] = {name: {key: value for key, value in self.assets[name].items() if key != 'data'}
                                 for name in sorted(seen)}
             return json.dumps(status, sort_keys=True, separators=(',', ':')).encode()
@@ -254,6 +268,7 @@ class AssetCache:
         self.etag = None
         self.pending_etag = None
         self.verified = {}
+        self.active = set()
         self.lock = threading.Lock()
         self.counters = dict(manifest_requests=0, asset_requests=0, bytes_received=0, cache_hits=0, evictions=0)
 
@@ -292,11 +307,15 @@ class AssetCache:
         path = self.directory/name
         if path.is_file():
             stat = path.stat()
-            signature = stat.st_mtime_ns, stat.st_size
-            if self.verified.get(name) == signature or (stat.st_size <= MAX_ASSET and digest(path.read_bytes()) == name.split('.')[0]):
-                os.utime(path, None)
-                stat = path.stat()
-                self.verified[name] = stat.st_mtime_ns, stat.st_size
+            signature = file_signature(stat)
+            if (stat.st_size == metadata['size'] and stat.st_size <= MAX_ASSET and
+                    (self.verified.get(name) == signature or digest(path.read_bytes()) == name.split('.')[0])):
+                # Pruning never evicts active assets. Refresh LRU time only
+                # when a file becomes active so progress updates need no writes.
+                if name not in self.active:
+                    os.utime(path, None)
+                    signature = file_signature(path.stat())
+                self.verified[name] = signature
                 with self.lock: self.counters['cache_hits'] += 1
                 return path
         with self.lock: self.counters['asset_requests'] += 1
@@ -309,8 +328,7 @@ class AssetCache:
             temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)
-        stat = path.stat()
-        self.verified[name] = stat.st_mtime_ns, stat.st_size
+        self.verified[name] = file_signature(path.stat())
         return path
 
     def localize(self, manifest):
@@ -339,15 +357,19 @@ class AssetCache:
         return result
 
     def prune(self, active):
-        files = [p for p in self.directory.iterdir() if p.is_file() and ASSET_ID.fullmatch(p.name)]
-        size = sum(p.stat().st_size for p in files)
-        for path in sorted(files, key=lambda p: p.stat().st_mtime_ns):
-            if size <= self.cache_bytes: break
-            if path.name in active: continue
-            size -= path.stat().st_size
-            path.unlink()
-            self.verified.pop(path.name, None)
-            self.counters['evictions'] += 1
+        with os.scandir(self.directory) as entries:
+            files = [(Path(entry.path), entry.stat()) for entry in entries
+                     if ASSET_ID.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)]
+        size = sum(stat.st_size for _, stat in files)
+        if size > self.cache_bytes:
+            retired = [(p, info) for p, info in files if p.name not in active]
+            for path, info in sorted(retired, key=lambda item: item[1].st_mtime_ns):
+                if size <= self.cache_bytes: break
+                size -= info.st_size
+                path.unlink()
+                self.verified.pop(path.name, None)
+                self.counters['evictions'] += 1
+        self.active = active
         self.counters['cache_bytes'] = size
         self.counters['cache_target_bytes'] = self.cache_bytes
         self.counters['active_assets'] = len(active)
