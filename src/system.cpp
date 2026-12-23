@@ -55,12 +55,6 @@ namespace gz_cesium {
 namespace cs = Cesium3DTilesSelection;
 using Clock = std::chrono::steady_clock;
 
-std::string redact(std::string message) {
-  message = std::regex_replace(message,
-      std::regex("([?&](access_token|key|token)=)[^&\\s\\\"'<>]+", std::regex::icase), "$1<redacted>");
-  return std::regex_replace(message, std::regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+"), "<redacted-token>");
-}
-
 class LogSink final : public spdlog::sinks::base_sink<std::mutex> {
  protected:
   void sink_it_(const spdlog::details::log_msg& message) override {

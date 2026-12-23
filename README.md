@@ -117,6 +117,39 @@ service provides no authentication. Live ROS topics still use DDS separately.
 
 The `--watch-pid PID` option exits the publisher when an owning viewer exits.
 
+## Export a static world for Chrono
+
+`gz_cesium_export` saves one site as a self-contained terrain pack. Chrono's
+static world loader reads it without Gazebo, a network connection or a token.
+
+```bash
+export CESIUM_ION_TOKEN_FILE=/absolute/path/to/cesium-token.txt
+ros2 run gz_cesium gz_cesium_export --origin 34.1377301205,-118.1255725710 \
+  --radius 150 --output worlds/caltech
+```
+
+The pack is a square that extends `--radius` metres from the origin in each
+direction. Tiles refine until their geometric error is at most `--detail`
+metres, 1 by default. The ground at `--spawn EAST,NORTH` becomes z = 0, and its
+ellipsoid height is recorded as the origin height. `--url` reads another tileset
+instead of Cesium ion. Run `gz_cesium_export --help` for all options.
+
+| File | Contents |
+| --- | --- |
+| `manifest.json` | Origin, bounds, spawn, friction, source credits, surveyed heights and SHA-256 checksums |
+| `collision.obj` | One mesh with every triangle, for contacts and lidar |
+| `visuals/` | The same triangles as textured OBJ, MTL and PNG files |
+
+The export stops without writing a pack if a tile fails to download or convert,
+the surface has a gap wider than about 1 m, or the mesh exceeds the 2,097,152
+triangles that Chrono accepts. The dozer starts facing east. If its start slopes
+more than 15% or is blocked, the error names the nearest clear spot.
+
+The highest surface counts as ground, so a spawn can land on a flat roof or a
+tree. The command warns if the spawn is more than 2 m above the lowest ground
+within 25 m. Exported tiles keep their provider's terms. Check them before
+storing or sharing a pack.
+
 ## Plugin configuration
 
 See `worlds/local_tiles.world` and `worlds/caltech.world` for examples.
@@ -220,10 +253,12 @@ for the underlying techniques.
 C++ cases cover ENU/node/up-axis transforms, portable textures, invalid
 normals and texture coordinates, mixed refinement modes, rotated footprints,
 resource-name isolation, reflected winding, malformed indices, empty tile
-hierarchies, unlit material export, transient GET recovery, permanent failures
-and bounded retry shutdown. HTTP cases cover separate caches,
-warm reuse, corrupt-transfer retries, reconnection, resource restrictions,
-eviction and texture conversion. `tools/ci` builds the pinned dependency and
+hierarchies, unlit material export, static pack clipping, texture orientation,
+coverage and spawn checks, transient GET recovery, permanent failures
+and bounded retry shutdown. Export cases cover a missing tile, a missing
+tileset and a stalled provider. HTTP cases cover separate caches, warm reuse,
+corrupt-transfer retries, reconnection, resource restrictions, eviction and
+texture conversion. `tools/ci` builds the pinned dependency and
 configures, builds, installs and tests a fresh package build; the GitHub Actions
 workflow uses Ubuntu 26.04, ROS Lyrical and Gazebo Jetty.
 

@@ -53,7 +53,7 @@ bool normalizeFinite(glm::dvec3& normal) {
   return true;
 }
 
-void addNormals(gz::common::SubMesh& mesh, const CesiumGltf::NormalAccessorType& normals,
+void addNormals(gz::common::SubMesh& mesh, std::vector<glm::vec3>& output, const CesiumGltf::NormalAccessorType& normals,
                 const glm::dmat3& transform, std::span<const glm::dvec3> points,
                 std::span<const std::uint32_t> indices) {
   const bool authored = std::visit(CesiumGltf::StatusFromAccessor{}, normals) == CesiumGltf::AccessorViewStatus::Valid &&
@@ -83,6 +83,7 @@ void addNormals(gz::common::SubMesh& mesh, const CesiumGltf::NormalAccessorType&
       if (!normalizeFinite(normal)) normal = glm::dvec3(0., 0., 1.);
     }
     mesh.AddNormal(normal.x, normal.y, normal.z);
+    output.emplace_back(normal);
   }
 }
 }  // namespace
@@ -243,6 +244,7 @@ std::shared_ptr<TileMesh> prepareMesh(const CesiumGltf::Model& model,
       result->maximum = glm::max(result->maximum, point);
       result->vertices.push_back(point);
       submesh->AddVertex(point.x, point.y, point.z);
+      result->texcoords.emplace_back(0.F);
       if (hasUv) {
         const auto coord = std::visit(CesiumGltf::TexCoordFromAccessor{i}, uv);
         if (!coord || !std::isfinite(coord->x) || !std::isfinite(coord->y))
@@ -250,11 +252,14 @@ std::shared_ptr<TileMesh> prepareMesh(const CesiumGltf::Model& model,
         // Gazebo's exporter and loader each flip V. Their round trip keeps
         // Gazebo's internal, image-origin convention, which matches glTF.
         submesh->AddTexCoord(coord->x, coord->y);
+        result->texcoords.back() = {coord->x, coord->y};
       }
     }
-    addNormals(*submesh, CesiumGltf::getNormalAccessorView(gltf, primitive), glm::dmat3(transform),
+    addNormals(*submesh, result->normals, CesiumGltf::getNormalAccessorView(gltf, primitive), glm::dmat3(transform),
                std::span<const glm::dvec3>(result->vertices).subspan(base), indices);
     for (const auto index : indices) submesh->AddIndex(index);
+    visual.firstTriangle = result->triangles.size();
+    visual.triangleCount = indices.size()/3;
     for (std::size_t i = 0; i < indices.size(); i += 3)
       result->triangles.push_back({base+indices[i], base+indices[i+1], base+indices[i+2]});
     result->visuals.push_back(std::move(visual));

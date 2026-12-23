@@ -24,6 +24,8 @@ class RetryAccessor final : public CesiumAsync::IAssetAccessor,
       unsigned attempts=8, double delay=.5)
       : inner_(std::move(inner)), attempts_(attempts), delay_(delay) {}
   std::atomic<std::uint64_t> requests{0}, retries{0}, failures{0}, pending{0};
+  // HTTP status of the latest failed response, or 0 without a response.
+  std::atomic<unsigned> failedStatus{0};
 
   CesiumAsync::Future<Request> get(const CesiumAsync::AsyncSystem& async,
       const std::string& url, const std::vector<THeader>& headers={}) override {
@@ -104,7 +106,10 @@ class RetryAccessor final : public CesiumAsync::IAssetAccessor,
             const auto code = data ? data->statusCode() : 0;
             const bool transient = !data || code == 408 || code == 429 || (code >= 500 && code <= 599);
             if (transient && self->schedule(job)) return;
-            if (!data || (code && (code < 200 || code >= 300))) ++self->failures;
+            if (!data || (code && (code < 200 || code >= 300))) {
+              self->failedStatus = code;
+              ++self->failures;
+            }
             --self->pending;
             job->promise.resolve(std::move(response));
           }).catchInMainThread([self, job](const std::exception& error) {

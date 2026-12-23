@@ -7,6 +7,13 @@
 #include <string>
 
 namespace gz_cesium {
+// Remove credentials and signed session values before showing a message.
+inline std::string redact(std::string message) {
+  message = std::regex_replace(message,
+      std::regex("([?&](access_token|key|token|session)=)[^&\\s\\\"'<>]+", std::regex::icase), "$1<redacted>");
+  return std::regex_replace(message, std::regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+"), "<redacted-token>");
+}
+
 inline std::string ionToken() {
   if (const auto* token = std::getenv("CESIUM_ION_TOKEN"); token && *token) return token;
   const auto* path = std::getenv("CESIUM_ION_TOKEN_FILE");
